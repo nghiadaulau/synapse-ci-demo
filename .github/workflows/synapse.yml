@@ -36,13 +36,23 @@ jobs:
           cd /tmp/synapse-ce
           go build -o "$HOME/.local/bin/synapse-cli" ./cmd/synapse-cli
 
-      - name: Synapse scan (SARIF + gate on high)
+      # The gate. The full JSON result feeds both the exit code and the PR report below.
+      - name: Synapse scan (gate on high)
         id: scan
         env:
           SYNAPSE_MISCONFIG_ENABLED: "true"
           SYNAPSE_SAST_ENABLED: "true"
           SYNAPSE_SECRET_SCAN_ENABLED: "true"
-        run: synapse-cli scan . --sarif --fail-on high > synapse.sarif
+        run: synapse-cli scan . --json --fail-on high > synapse.json
+
+      # SARIF for the Code scanning tab (per-line annotations). The gate already ran above, so ignore the exit here.
+      - name: Synapse scan (SARIF for code scanning)
+        if: always()
+        env:
+          SYNAPSE_MISCONFIG_ENABLED: "true"
+          SYNAPSE_SAST_ENABLED: "true"
+          SYNAPSE_SECRET_SCAN_ENABLED: "true"
+        run: synapse-cli scan . --sarif > synapse.sarif || true
 
       - name: Upload SARIF to code scanning
         if: always()
@@ -50,33 +60,85 @@ jobs:
         with:
           sarif_file: synapse.sarif
 
-      - name: Comment findings on the PR
+      - name: Post report on the PR
         if: always() && github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          GATE: ${{ steps.scan.outcome }}
         run: |
-          err=$(jq '[.runs[0].results[]|select(.level=="error")]|length' synapse.sarif)
-          warn=$(jq '[.runs[0].results[]|select(.level=="warning")]|length' synapse.sarif)
-          note=$(jq '[.runs[0].results[]|select(.level=="note")]|length' synapse.sarif)
+          crit=$(jq '[.findings[]|select(.Severity=="critical")]|length' synapse.json)
+          high=$(jq '[.findings[]|select(.Severity=="high")]|length' synapse.json)
+          med=$(jq '[.findings[]|select(.Severity=="medium")]|length' synapse.json)
+          low=$(jq '[.findings[]|select(.Severity=="low" or .Severity=="info")]|length' synapse.json)
+
           {
             echo "## Synapse security scan"
             echo
-            if [ "${{ steps.scan.outcome }}" = "failure" ]; then
-              echo "Gate: **FAILED** — findings at or above high severity. Merge is blocked."
+            if [ "$GATE" = "failure" ]; then
+              echo "**Kết quả: FAILED.** Có finding từ mức high trở lên. Merge bị chặn cho tới khi xử lý xong."
             else
-              echo "Gate: passed."
+              echo "**Kết quả: PASSED.** Không có finding nào từ mức high trở lên."
             fi
             echo
-            echo "| Severity | Count |"
+            echo "| Mức | Số lượng |"
             echo "|---|---|"
-            echo "| High / Critical | $err |"
-            echo "| Medium | $warn |"
-            echo "| Low / Note | $note |"
+            echo "| Critical | $crit |"
+            echo "| High | $high |"
+            echo "| Medium | $med |"
+            echo "| Low | $low |"
             echo
-            echo "High / Critical findings:"
+
+            ndep=$(jq '[.vulnerabilities[].Component]|unique|length' synapse.json)
+            if [ "$ndep" -gt 0 ]; then
+              echo "### Dependencies cần nâng cấp"
+              echo
+              echo "Sửa \`requirements.txt\`, nâng mỗi package lên bản đã vá mới nhất (tối thiểu như cột \"Nâng lên\")."
+              echo
+              echo "| Package | Đang dùng | Nâng lên | Số CVE | Mức cao nhất |"
+              echo "|---|---|---|---|---|"
+              jq -r '
+                .vulnerabilities
+                | group_by(.Component)
+                | map({
+                    comp: .[0].Component,
+                    ver: .[0].Version,
+                    fix: ((map(.FixedVersion) | map(select(. != null and . != "")) | max) // "chưa có bản vá"),
+                    n: length,
+                    sev: (if any(.[]; .Severity=="critical") then "critical"
+                          elif any(.[]; .Severity=="high") then "high"
+                          elif any(.[]; .Severity=="medium") then "medium" else "low" end)
+                  })
+                | sort_by(.n) | reverse
+                | .[] | "| \(.comp) | \(.ver) | >= \(.fix) | \(.n) | \(.sev) |"' synapse.json
+              echo
+              echo "<details><summary>Xem toàn bộ CVE (sắp theo mức và EPSS)</summary>"
+              echo
+              jq -r '
+                .vulnerabilities
+                | sort_by([ (if .Severity=="critical" then 0 elif .Severity=="high" then 1 elif .Severity=="medium" then 2 else 3 end), (-.EPSS) ])
+                | .[]
+                | "- **\(.ID)** [\(.Severity)] \(.Component) \(.Version), fix \(.FixedVersion // "chưa có") "
+                  + (if .KEV then "(KEV) " else "" end)
+                  + "(EPSS \((.EPSS*100|floor))%)"' synapse.json
+              echo
+              echo "</details>"
+              echo
+            fi
+
+            ncode=$(jq '[.findings[]|select(.Kind!="sca")]|length' synapse.json)
+            if [ "$ncode" -gt 0 ]; then
+              echo "### Code và config"
+              echo
+              jq -r '
+                .findings[] | select(.Kind != "sca")
+                | "- **\(.Title)** [\(.Severity)] `\(.DedupKey | split(":")[1])`\n  \(.Description | split("\n")[0])"' synapse.json
+              echo
+            fi
+
+            echo "_Annotate trên từng dòng và lịch sử alert nằm ở tab **Code scanning** của repo._"
             echo
-            jq -r '.runs[0].results[] | select(.level=="error") | "- **\(.ruleId)** — \(.message.text)"' synapse.sarif | sort -u | head -15
-            echo
-            echo "_Full results are in the repository Code scanning tab._"
+            echo "<sub>Quét bằng [Synapse](https://github.com/KKloudTarus/synapse-ce): SCA, SAST, secret, IaC misconfig. Gate \`--fail-on high\`.</sub>"
           } > comment.md
-          gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md
+
+          gh pr comment "$PR" --edit-last --body-file comment.md || gh pr comment "$PR" --body-file comment.md
