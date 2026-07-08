@@ -1,0 +1,82 @@
+name: Synapse Security Scan
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+  pull-requests: write
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.4'
+
+      - name: Install syft + grype
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh  | sh -s -- -b "$HOME/.local/bin"
+          curl -sSfL https://raw.githubusercontent.com/anchore/grype/main/install.sh | sh -s -- -b "$HOME/.local/bin"
+
+      - name: Build synapse-cli
+        env:
+          GOTOOLCHAIN: auto
+        run: |
+          git clone --depth 1 https://github.com/KKloudTarus/synapse-ce.git /tmp/synapse-ce
+          cd /tmp/synapse-ce
+          go build -o "$HOME/.local/bin/synapse-cli" ./cmd/synapse-cli
+
+      - name: Synapse scan (SARIF + gate on high)
+        id: scan
+        env:
+          SYNAPSE_MISCONFIG_ENABLED: "true"
+          SYNAPSE_SAST_ENABLED: "true"
+          SYNAPSE_SECRET_SCAN_ENABLED: "true"
+        run: synapse-cli scan . --sarif --fail-on high > synapse.sarif
+
+      - name: Upload SARIF to code scanning
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: synapse.sarif
+
+      - name: Comment findings on the PR
+        if: always() && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          err=$(jq '[.runs[0].results[]|select(.level=="error")]|length' synapse.sarif)
+          warn=$(jq '[.runs[0].results[]|select(.level=="warning")]|length' synapse.sarif)
+          note=$(jq '[.runs[0].results[]|select(.level=="note")]|length' synapse.sarif)
+          {
+            echo "## Synapse security scan"
+            echo
+            if [ "${{ steps.scan.outcome }}" = "failure" ]; then
+              echo "Gate: **FAILED** — findings at or above high severity. Merge is blocked."
+            else
+              echo "Gate: passed."
+            fi
+            echo
+            echo "| Severity | Count |"
+            echo "|---|---|"
+            echo "| High / Critical | $err |"
+            echo "| Medium | $warn |"
+            echo "| Low / Note | $note |"
+            echo
+            echo "High / Critical findings:"
+            echo
+            jq -r '.runs[0].results[] | select(.level=="error") | "- **\(.ruleId)** — \(.message.text)"' synapse.sarif | sort -u | head -15
+            echo
+            echo "_Full results are in the repository Code scanning tab._"
+          } > comment.md
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md
